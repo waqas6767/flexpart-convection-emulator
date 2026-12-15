@@ -20,6 +20,7 @@ redistribution and from 4 OpenMP threads); `noconv` has convection switched off.
 | Mass above 10 km | 1.44 / 1.41 % | **1.43 %** | 1.65 % |
 | Mass in the lowest 500 m | 48.86 / 48.90 % | **48.69 %** | 43.31 % |
 | Mass at 14–18 km | 0.51 / 0.50 % | 0.32 % | 0.39 % |
+| Run time (4 threads, laptop) | 33 s | **53 s** (batched) | — |
 
 Without convection 90 % of the mass stays below 500 m and nothing rises above 4 km. With v5 the share of
 convection's effect that is reproduced stays at 94–97 % throughout the day (no drift). The remaining bias:
@@ -53,7 +54,15 @@ tropical tropopause layer). Full hourly tables: `results/coupled_24h_v5.txt`, `r
    convection flag, cloud-base mass flux, cloud top, mass matrix (`frac × dpr/ga`) and subsidence. The
    subsidence is computed from the matrix: in FLEXPART's scheme it equals the net upward mass flux through
    each interface (checked on 87,351 interfaces, agreement to 1.4 × 10⁻⁷, `data/compare_sub.py`).
-6. **Evaluation** (`ftorch_test/`, `coupled/`): Fortran and Python agree to 10⁻¹⁰; then 3-hour and
+6. **Batching** (`flexpart_patches/patch_convemu_batch.py`): in `convmix` all grid columns of the
+   mother domain are built first, the emulator runs once on all of them, and then the particles are
+   moved column by column as before. Almost all of the cost of one emulator call is fixed overhead
+   (about 14 ms per call, whether for 1 or 2,000 columns), so this made the 24-hour run 39 times
+   faster (2,063 s → 53 s) with the same results (96 % of convection's effect, profile L1 0.045 vs 0.042
+   per column, within the run-to-run noise; `results/coupled_24h_v5_batched.txt`). Batched and
+   single-column calls agree to 1.4 × 10⁻⁵ on 3,000 columns, with no change of the convection decision
+   or the cloud top.
+7. **Evaluation** (`ftorch_test/`, `coupled/`): Fortran and Python agree to 10⁻¹⁰; then 3-hour and
    24-hour coupled runs against FLEXPART's own scheme, a repeat run (noise floor) and no convection.
 
 ## Model versions (offline test, Indian Ocean 2025 / Atlantic 2025)
@@ -74,8 +83,8 @@ overestimated); v5's flux fine-tuning removed that bias.
 
 ## Limitations
 
-- **Speed.** Called once per column, the emulator makes the 24-hour run take about 35 min instead of under a minute.
-  Almost all of it is per-call overhead; batching all columns of a time step into one call is the next step.
+- **Speed.** With batching the emulator run takes 53 s against 33 s for FLEXPART's own scheme (one call per
+  column took 34 min). Nested grids still call the emulator column by column.
 - **Tropopause layer.** Too little air detrains at 14–18 km (see above).
 - **One case.** The coupled evaluation so far covers one day over one region.
 - **GFS quirk, not changed:** FLEXPART reads the GFS near-surface fields (10 m wind, 2 m temperature)
@@ -91,10 +100,13 @@ and FTorch (`~/phase2/ftorch-install`).
 
 1. Patch FLEXPART: `python3 patch_verttransform.py src/verttransform_mod.f90`,
    `python3 patch_gfs_underground.py src/verttransform_mod.f90`, `python3 patch_convdump.py src/conv_mod.f90`,
-   `python3 patch_convdump_sub.py src/conv_mod.f90`, `python3 patch_convemu.py src/conv_mod.f90`.
+   `python3 patch_convdump_sub.py src/conv_mod.f90`, `python3 patch_convemu.py src/conv_mod.f90`,
+   `python3 patch_convemu_batch.py src/conv_mod.f90`.
 2. Normal build: `make eta=no`. Build with the emulator:
    `LIBRARY_PATH=<ftorch>/lib:<conda env>/lib:<torch>/lib:$LIBRARY_PATH make eta=no FUSER="-DUSE_FTORCH -I<ftorch>/include/ftorch" LIBS="-leccodes -leccodes_f90 -lm -lnetcdff -lftorch"`.
 3. Dataset: `bash make_gfs_dataset.sh` (resumable), then upload `dataset/npz` to Google Drive.
 4. Train: `training/Phase2_Train_FLEXPART_Columns.ipynb` on a Colab GPU.
 5. Check the Fortran link: `bash ftorch_test/run_ftorch_test.sh <model.pt>`.
-6. Coupled comparison: `bash coupled/run_long_comparison.sh <model.pt>`, then `python3 coupled/compare_long.py`.
+6. Coupled comparison: `bash coupled/run_long_comparison.sh <model.pt>`, then `python3 coupled/compare_long.py`;
+   timed batched run: `bash coupled/run_batched_emu.sh <model.pt>`, then
+   `python3 coupled/compare_long.py ~/phase2/flexpart/tests long_out_emu_batch`.
