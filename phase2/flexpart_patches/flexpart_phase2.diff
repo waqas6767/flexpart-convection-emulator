@@ -1,0 +1,273 @@
+diff --git a/src/conv_mod.f90 b/src/conv_mod.f90
+index acdf6c7..bc4937e 100644
+--- a/src/conv_mod.f90
++++ b/src/conv_mod.f90
+@@ -13,6 +13,69 @@
+ !          - Moved all subroutines related to the convection to this module
+ !*******************************************************************************
+ 
++#ifdef USE_FTORCH
++module conv_emulator_mod
++  !*****************************************************************************
++  ! Phase 2 (ML emulator): FLEXPART's convection scheme emulated by a neural   *
++  ! network (TorchScript), called through FTorch. Active only if the           *
++  ! environment variable FLEXPART_CONVEMU holds the path of the model file.    *
++  ! Model inputs (one column): T (K), q (kg/kg), p (Pa) on the convection      *
++  ! levels, surface pressure (Pa), old cloud-base mass flux. Outputs:          *
++  ! convection probability, cloud-top level (0-based), redistribution matrix   *
++  ! as fractions (rows sum to 1, identity without convection), new cbmf.       *
++  !*****************************************************************************
++  use, intrinsic :: iso_fortran_env, only : sp => real32, int64
++  use ftorch, only : torch_model, torch_tensor, torch_kCPU, torch_model_load, &
++                     torch_model_forward, torch_tensor_from_array, torch_delete
++  implicit none
++  private
++  public :: convemu_active, convemu_column
++  logical, save :: checked = .false., active = .false.
++  type(torch_model), save :: model
++contains
++  logical function convemu_active()
++    character(len=1024) :: path
++    integer :: st
++!$omp critical (convemu_init)
++    if (.not. checked) then
++      path = ' '
++      call get_environment_variable('FLEXPART_CONVEMU', path, status=st)
++      if (st .eq. 0 .and. len_trim(path) .gt. 0) then
++        call torch_model_load(model, trim(path), torch_kCPU)
++        active = .true.
++        write(*,*) 'CONVEMU: convection computed by the emulator ', trim(path)
++      endif
++      checked = .true.
++    endif
++    convemu_active = active
++!$omp end critical (convemu_init)
++  end function convemu_active
++
++  subroutine convemu_column(n, t, q, p, ps, cbold, prob, top, frac, cbnew)
++    integer, intent(in) :: n
++    real, intent(in) :: t(n), q(n), p(n), ps, cbold
++    real, intent(out) :: prob, frac(n,n), cbnew
++    integer, intent(out) :: top
++    real(sp), target :: ti(1,n), qi(1,n), pi(1,n), psi(1), cbi(1), po(1), mo(1,n,n), cbo(1)
++    integer(int64), target :: tpo(1)
++    type(torch_tensor) :: inp(5), out(4)
++    ti(1,:) = t; qi(1,:) = q; pi(1,:) = p; psi(1) = ps; cbi(1) = cbold
++    call torch_tensor_from_array(inp(1), ti, torch_kCPU)
++    call torch_tensor_from_array(inp(2), qi, torch_kCPU)
++    call torch_tensor_from_array(inp(3), pi, torch_kCPU)
++    call torch_tensor_from_array(inp(4), psi, torch_kCPU)
++    call torch_tensor_from_array(inp(5), cbi, torch_kCPU)
++    call torch_tensor_from_array(out(1), po, torch_kCPU)
++    call torch_tensor_from_array(out(2), tpo, torch_kCPU)
++    call torch_tensor_from_array(out(3), mo, torch_kCPU)
++    call torch_tensor_from_array(out(4), cbo, torch_kCPU)
++    call torch_model_forward(model, inp, out)
++    prob = po(1); top = int(tpo(1)); frac = mo(1,:,:); cbnew = cbo(1)
++    call torch_delete(inp)
++    call torch_delete(out)
++  end subroutine convemu_column
++end module conv_emulator_mod
++#endif
+ module conv_mod
+ 
+   use com_mod, only: lconvection, numthreads,nxmaxn, nymaxn,numbnests
+@@ -572,6 +635,9 @@ subroutine calcmatrix(lconv,delt,cbmf,ithread)
+   use com_mod
+   use class_gribfile_mod
+   use qvsat_mod
++#ifdef USE_FTORCH
++  use conv_emulator_mod, only : convemu_active
++#endif
+ 
+   implicit none
+ 
+@@ -656,9 +722,19 @@ subroutine calcmatrix(lconv,delt,cbmf,ithread)
+   phconv_hpa(1:nconvlev+1,ithread)=phconv(1:nconvlev+1,ithread)/100.
+   ! LB end
+     
++#ifdef USE_FTORCH
++  ! Phase 2: the emulator replaces convect if FLEXPART_CONVEMU is set
++  if (convemu_active()) then
++    call convemu_calcmatrix(lconv, delt, cbmf, ithread)
++    return
++  endif
++#endif
+   call convect(nconvlevmax, nconvlev, delt, iflag, &
+        precip, wd, tprime, qprime, cbmf, ithread)
+ 
++  ! Phase 2 (ML emulator): dump inputs and outputs of this column
++  call dump_convcolumn(delt, iflag, cbmfold, cbmf, ithread)
++
+   ! do not update fmassfrac and cloudbase massflux
+   ! if no convection takes place or
+   ! if a CFL criterion is violated in convect43c.f
+@@ -696,6 +772,144 @@ subroutine calcmatrix(lconv,delt,cbmf,ithread)
+   ! LB end
+ end subroutine calcmatrix
+ 
++#ifdef USE_FTORCH
++subroutine convemu_calcmatrix(lconv, delt, cbmf, ithread)
++  !*****************************************************************************
++  ! Phase 2: emulator version of the convect step of calcmatrix. Uses the     *
++  ! column calcmatrix has prepared (tconv, qconv, pconv, psconv, dpr) and sets  *
++  ! what redist needs: lconv, cbmf, nconvtop, fmassfrac and sub.               *
++  !*****************************************************************************
++  use par_mod
++  use com_mod
++  use conv_emulator_mod
++  implicit none
++  logical, intent(out) :: lconv
++  real, intent(in) :: delt
++  real, intent(inout) :: cbmf
++  integer, intent(in) :: ithread
++  integer :: n, k, top, nt
++  real :: prob, cbnew, offd, rlevmass
++  real :: frac(nconvlev,nconvlev), fm(nconvlev,nconvlev)
++
++  n = nconvlev
++  lconv = .false.
++  call convemu_column(n, tconv(1:n,ithread), qconv(1:n,ithread), pconv(1:n,ithread), &
++       psconv, cbmf, prob, top, frac, cbnew)
++  offd = sum(frac)
++  do k = 1, n
++    offd = offd - frac(k,k)
++  end do
++  if (offd .le. 1.e-12) return          ! gate off: no convection, cbmf unchanged
++
++  nt = min(top + 1, n - 1)              ! cloud top as a Fortran level (model counts from 0)
++  nconvtop = nt
++  lconv = .true.
++  cbmf = cbnew
++  do k = 1, nt                          ! fractions -> air mass per unit area, as calcmatrix does
++    rlevmass = dpr(k,ithread)/ga
++    fmassfrac(k,1:nt,ithread) = frac(k,1:nt) * rlevmass
++    fmassfrac(k,k,ithread) = fmassfrac(k,k,ithread) + rlevmass - sum(fmassfrac(k,1:nt,ithread))
++  end do
++  ! compensating subsidence: net upward mass flux through the interface below each level
++  fm(1:nt,1:nt) = fmassfrac(1:nt,1:nt,ithread) / delt
++  do k = 1, nt
++    fm(k,k) = 0.
++  end do
++  sub(:,ithread) = 0.
++  do k = 2, nt
++    sub(k,ithread) = sum(fm(1:k-1,k:nt)) - sum(fm(k:nt,1:k-1))
++  end do
++end subroutine convemu_calcmatrix
++#endif
++
++subroutine dump_convcolumn(delt, iflag, cbmfold, cbmf, ithread)
++  !*****************************************************************************
++  ! Phase 2 of the FLEXPART convection emulator: writes one record per call of *
++  ! convect to convdump_tNNN.bin (one file per OpenMP thread, stream access).  *
++  ! Active only if the environment variable FLEXPART_CONVDUMP=1.               *
++  !                                                                            *
++  ! Record (4-byte ints/reals, little endian):                                 *
++  !   int  magic(=20261109), n(=nconvlev), nt, iflag, accepted                 *
++  !   real delt, psconv[Pa], cbmfold, cbmf(new)                                *
++  !   real pconv(1:n)[Pa], phconv(1:n+1)[Pa], tconv(1:n)[K], qconv(1:n)[kg/kg] *
++  !   real frac(1:nt,1:nt) row by row, only if accepted=1 (nt=nconvtop, else 0)*
++  ! frac(k,kk) = fraction of the air of level k moved to level kk (rows sum 1),*
++  ! i.e. calcmatrix's fmassfrac divided by dpr(k)/ga.                          *
++  !*****************************************************************************
++  use par_mod
++  use com_mod
++  implicit none
++  real, intent(in) :: delt, cbmfold, cbmf
++  integer, intent(in) :: iflag, ithread
++  integer, parameter :: maxthreads = 512
++  integer, save :: dumpmode = -1
++  integer, save :: units(maxthreads) = 0
++  logical, save :: isopen(maxthreads) = .false.
++  integer, save :: usub(maxthreads) = 0
++  logical, save :: subopen(maxthreads) = .false.
++  integer :: k, kk, accepted, n, nt
++  character(len=64) :: fname
++  character(len=16) :: envval
++  real :: frac(nconvlevmax), rlevmass, summe
++
++  if (dumpmode .lt. 0) then
++!$omp critical (convdump_init)
++    if (dumpmode .lt. 0) then
++      envval = ' '
++      call get_environment_variable('FLEXPART_CONVDUMP', envval)
++      if (trim(envval) .eq. '1') then
++        dumpmode = 1
++        write(*,*) 'CONVDUMP: writing convection columns to convdump_t*.bin'
++      else
++        dumpmode = 0
++      endif
++    endif
++!$omp end critical (convdump_init)
++  endif
++  if (dumpmode .eq. 0) return
++  if (ithread .lt. 1 .or. ithread .gt. maxthreads) return
++
++  if (.not. isopen(ithread)) then
++    write(fname,'(a,i3.3,a)') 'convdump_t', ithread, '.bin'
++    open(newunit=units(ithread), file=trim(fname), access='stream', &
++         form='unformatted', status='replace', action='write')
++    isopen(ithread) = .true.
++  endif
++
++  ! same acceptance test as calcmatrix
++  accepted = 0
++  if ((iflag .eq. 1 .or. iflag .eq. 4) .and. &
++      .not. (cbmf .le. 0. .and. cbmfold .le. 0.)) accepted = 1
++  n = nconvlev
++  nt = 0
++  if (accepted .eq. 1) nt = nconvtop
++
++  write(units(ithread)) 20261109, n, nt, iflag, accepted
++  write(units(ithread)) delt, psconv, cbmfold, cbmf
++  write(units(ithread)) pconv(1:n,ithread), phconv(1:n+1,ithread), &
++       tconv(1:n,ithread), qconv(1:n,ithread)
++  do k = 1, nt
++    rlevmass = dpr(k,ithread)/ga
++    summe = 0.
++    do kk = 1, nt
++      frac(kk) = delt*fmass(k,kk,ithread)/rlevmass
++      summe = summe + frac(kk)
++    end do
++    frac(k) = frac(k) + 1. - summe
++    write(units(ithread)) frac(1:nt)
++  end do
++  ! compensating subsidence (needed by redist), separate file, one record per accepted column
++  if (nt .gt. 0) then
++    if (.not. subopen(ithread)) then
++      write(fname,'(a,i3.3,a)') 'convsub_t', ithread, '.bin'
++      open(newunit=usub(ithread), file=trim(fname), access='stream', &
++           form='unformatted', status='replace', action='write')
++      subopen(ithread) = .true.
++    endif
++    write(usub(ithread)) nt, sub(1:nt+1,ithread)
++  endif
++end subroutine dump_convcolumn
++
+ subroutine redist(itime,ipart,ktop,ipconv,ithread)
+ 
+   !**************************************************************************
+diff --git a/src/verttransform_mod.f90 b/src/verttransform_mod.f90
+index 738662c..c55dce9 100644
+--- a/src/verttransform_mod.f90
++++ b/src/verttransform_mod.f90
+@@ -1414,6 +1414,11 @@ subroutine verttransform_gfs(n,uuh,vvh,wwh,pvh)
+       wzlev(llev)=0.
+       uvwzlev(ix,jy,llev)=0.
+       rhoh(llev)=pold/(r_air*tvold)
++      ! fix: fill below-ground levels 1..llev-1 (never set before; neighbours read them)
++      do kz=llev-1,1,-1
++        uvwzlev(ix,jy,kz)=uvwzlev(ix,jy,kz+1)-(r_air/ga)*log(akz(kz)/akz(kz+1))* &
++             tth(ix,jy,llev,n)*(1.+0.608*qvh(ix,jy,llev,n))
++      end do
+ 
+ !    if ((jy.eq.0).and.(ix.eq.0)) print*, 'in loop 2'
+ 
+@@ -1633,6 +1638,7 @@ subroutine verttransform_gfs(n,uuh,vvh,wwh,pvh)
+ 
+ 
+           dz2=0.
++          dz=dz1+dz2 ! fix: dz was not set in this branch
+         endif
+ 
+         ix1=ix-1

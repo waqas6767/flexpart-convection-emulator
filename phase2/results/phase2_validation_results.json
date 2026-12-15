@@ -1,0 +1,74 @@
+{
+  "config": {
+    "moved_air_weight": 0.8,
+    "seed": 42,
+    "gate_epochs": 15,
+    "gate_threshold": 0.3,
+    "top_epochs": 30,
+    "top_confidence": 0.95,
+    "top_slack": 3,
+    "redist_epochs": 80,
+    "redist_hidden": [
+      512,
+      512,
+      512,
+      512
+    ],
+    "flux_finetune_epochs": 15,
+    "flux_finetune_weight": 0.5,
+    "flux_finetune_lr": 0.0001,
+    "weight_decay": 1e-05,
+    "flux_loss_weight": 0.5,
+    "l1_weight": 0.05,
+    "cbmf_epochs": 25,
+    "batch_size": 512,
+    "lr": 0.001
+  },
+  "nlev": 24,
+  "torch_version": "2.14.1+cu130",
+  "train_columns": 882800,
+  "results": {
+    "test": {
+      "columns": 88558,
+      "convective_share": 0.8025361909708891,
+      "gate_F1": 0.9907997069431921,
+      "gate_TP_FP_FN": [
+        70323,
+        558,
+        748
+      ],
+      "cautious_top_at_or_above_true": 0.9943718253577408,
+      "mass_flux_max_relative_error": 0.30829837918281555,
+      "mass_flux_max_relative_error_where_flux_ge_10pct": 0.11857576668262482,
+      "mass_flux_max_relative_error_true_top": 0.3296468257904053,
+      "offdiag_relative_error_median": 0.6952713131904602,
+      "offdiag_relative_error_median_strongest_10pct": 0.6995285749435425,
+      "offdiag_relative_error_median_true_top": 0.6749547719955444,
+      "particle_W1_hPa_median": 0.016977841034531593,
+      "particle_W1_hPa_p95": 0.054204314947128296,
+      "cbmf_R2": 0.9896217584609985,
+      "row_sums_equal_1": true
+    },
+    "atlantic": {
+      "columns": 88644,
+      "convective_share": 0.7770407472586978,
+      "gate_F1": 0.9743328550932568,
+      "gate_TP_FP_FN": [
+        67911,
+        2609,
+        969
+      ],
+      "cautious_top_at_or_above_true": 0.9913327526132404,
+      "mass_flux_max_relative_error": 0.21203777194023132,
+      "mass_flux_max_relative_error_where_flux_ge_10pct": 0.21203777194023132,
+      "mass_flux_max_relative_error_true_top": 0.28970324993133545,
+      "offdiag_relative_error_median": 0.5691336989402771,
+      "offdiag_relative_error_median_strongest_10pct": 0.5580572485923767,
+      "offdiag_relative_error_median_true_top": 0.49214640259742737,
+      "particle_W1_hPa_median": 0.006587676238268614,
+      "particle_W1_hPa_p95": 0.05079137533903122,
+      "cbmf_R2": 0.9556261897087097,
+      "row_sums_equal_1": true
+    }
+  }
+}

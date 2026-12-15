@@ -119,3 +119,7 @@ The saved v5 model was re-evaluated with gate thresholds from 0.5 to 0.2, withou
 FLEXPART is developed by its community (Stohl et al. 2005; Pisso et al. 2019; Bakels et al. 2024) and is
 not included here; the notebooks download it at run time. ERA5 data: Copernicus Climate Change Service
 (Hersbach et al. 2020), CC-BY licence. Code in this repository: MIT licence (see `LICENSE`).
+
+## Phase 2: coupled into FLEXPART
+
+The emulator now runs inside FLEXPART 11 through FTorch, retrained on 1.5 million columns written by FLEXPART itself from GFS data. In a 24-hour run with 100,000 particles over the tropical Indian Ocean it reproduces 96 % of convection's effect on the vertical particle distribution. Patches, dataset scripts, training notebook and results: [phase2/](phase2/README.md).
